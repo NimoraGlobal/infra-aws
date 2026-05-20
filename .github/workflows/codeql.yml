@@ -1,36 +1,130 @@
 name: CodeQL — SAST
 
+# ─────────────────────────────────────────────────────────────
+# WHEN TO RUN
+# ─────────────────────────────────────────────────────────────
+# Runs on every push or PR targeting main or release branches.
+# Skips runs when only documentation or config files changed
+# (no point scanning code when only a README was updated).
+# Also runs a full weekly scan every Monday at 01:30 UTC
+# regardless of what changed — catches newly discovered CVEs
+# in code that hasn't been touched recently.
+# ─────────────────────────────────────────────────────────────
 on:
   push:
-    branches:
-      - main
-      - "release/*"
+    branches: [main, "release/*"]
+    paths-ignore:
+      - "**.md"        # markdown docs — no code to scan
+      - ".gitignore"   # git config — no code to scan
+      - "docs/**"      # documentation folder — no code to scan
   pull_request:
-    branches:
-      - main
-      - "release/*"
+    branches: [main, "release/*"]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+      - "docs/**"
   schedule:
-    # Weekly full scan — Monday 01:30 UTC (off-peak)
-    - cron: "30 1 * * 1"
+    - cron: "30 1 * * 1"   # every Monday 01:30 UTC — weekly full scan
+
+# ─────────────────────────────────────────────────────────────
+# CONCURRENCY — PREVENT WASTED RUNS
+# ─────────────────────────────────────────────────────────────
+# If a developer pushes two commits quickly to the same branch,
+# this cancels the first scan and only runs the latest one.
+# Saves runner minutes and keeps PR checks up to date faster.
+# ─────────────────────────────────────────────────────────────
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  analyze:
-    name: 🔬 CodeQL SAST
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 1 — DETECT
+  # Scans the repo to find which programming languages are
+  # present. Builds a dynamic list (matrix) so the analyze job
+  # below only runs for languages that actually exist.
+  #
+  # Example outputs:
+  #   If repo has .py files  → matrix: ["python"], found: true
+  #   If repo has no code    → matrix: [],         found: false
+  #
+  # This means adding a new language in future only requires
+  # one new line here — nothing else needs changing.
+  # ─────────────────────────────────────────────────────────────
+  detect:
+    name: 🔍 Detect Languages
     runs-on: ubuntu-latest
+    permissions:
+      contents: read       # needs to read files to detect languages
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}   # e.g. ["python","go"]
+      found: ${{ steps.set.outputs.found }}     # true or false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build language matrix
+        id: set
+        run: |
+          langs=()
+
+          # Check for each language by looking for the first matching file.
+          # Using head -1 is faster than counting all files — we only need
+          # to know if at least one file exists, not how many there are.
+
+          # Python — check for any .py file
+          [ "$(find . -name '*.py' -not -path './.git/*' | head -1)" ] \
+            && langs+=("python")
+
+          # JavaScript / TypeScript — check for any .js or .ts file
+          [ "$(find . \( -name '*.js' -o -name '*.ts' \) -not -path './.git/*' | head -1)" ] \
+            && langs+=("javascript")
+
+          # Go — check for any .go file
+          [ "$(find . -name '*.go' -not -path './.git/*' | head -1)" ] \
+            && langs+=("go")
+
+          # If no supported languages found, mark as empty and exit cleanly.
+          # The analyze job will be skipped; the skip job will report a pass.
+          if [ ${#langs[@]} -eq 0 ]; then
+            echo "matrix=[]"   >> $GITHUB_OUTPUT
+            echo "found=false" >> $GITHUB_OUTPUT
+
+          else
+            # Convert the bash array into a JSON array string.
+            # Example: ("python" "go") → ["python","go"]
+            matrix=$(printf '"%s",' "${langs[@]}" | sed 's/,$//')
+            echo "matrix=[$matrix]" >> $GITHUB_OUTPUT
+            echo "found=true"       >> $GITHUB_OUTPUT
+          fi
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 2 — ANALYZE
+  # Runs CodeQL static analysis for each detected language.
+  # One parallel job is spun up per language (e.g. python and
+  # go would run simultaneously, not one after the other).
+  #
+  # Only runs if the detect job found at least one source file.
+  # If the repo has no scannable code, this job is skipped
+  # entirely and the skip job below reports a clean pass.
+  #
+  # timeout-minutes: 30 — kills the job if CodeQL hangs,
+  # preventing a stuck scan from blocking PRs indefinitely.
+  # ─────────────────────────────────────────────────────────────
+  analyze:
+    name: 🔬 CodeQL SAST (${{ matrix.language }})
+    needs: detect                                    # always wait for detect to finish first
+    if: needs.detect.outputs.found == 'true'         # skip entirely if no source files found
+    runs-on: ubuntu-latest
+    timeout-minutes: 30                              # kill job if it hangs
     permissions:
       actions: read
       contents: read
-      security-events: write
-
+      security-events: write    # required to upload results to GitHub Security tab
     strategy:
-      fail-fast: false
+      fail-fast: false          # if python scan fails, still run go scan (don't abort all)
       matrix:
-        language:
-          - python
-        # Add languages as the codebase grows:
-        # - javascript
-        # - go
-
+        language: ${{ fromJson(needs.detect.outputs.matrix) }}   # dynamic — set by detect job
     steps:
       - uses: actions/checkout@v4
 
@@ -38,12 +132,31 @@ jobs:
         uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
-          queries: security-extended    # broader than default — catches more patterns
+          queries: security-extended    # broader ruleset — catches more patterns than default
 
       - name: Autobuild
+        # CodeQL needs to observe the code being compiled/interpreted.
+        # Autobuild handles this automatically for most languages.
         uses: github/codeql-action/autobuild@v3
 
       - name: Perform CodeQL Analysis
+        # Runs the actual scan and uploads results to the
+        # GitHub Security tab → Code scanning alerts.
         uses: github/codeql-action/analyze@v3
         with:
-          category: "/language:${{ matrix.language }}"
+          category: "/language:${{ matrix.language }}"   # tags results by language in Security tab
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 3 — SKIP
+  # Reports a clean pass on the PR checks page when there are
+  # no source files to scan (e.g. a repo with only .gitignore
+  # or terraform files). Without this job, the PR check would
+  # show as missing/pending and block merging.
+  # ─────────────────────────────────────────────────────────────
+  skip:
+    name: 🔬 CodeQL SAST — no source files, skipped
+    needs: detect
+    if: needs.detect.outputs.found == 'false'   # only runs when analyze is skipped
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No scannable source files found — CodeQL skipped cleanly."
