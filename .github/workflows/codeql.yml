@@ -61,7 +61,7 @@ jobs:
       matrix: ${{ steps.set.outputs.matrix }}   # e.g. ["python","go"]
       found: ${{ steps.set.outputs.found }}     # true or false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Build language matrix
         id: set
@@ -126,7 +126,7 @@ jobs:
       matrix:
         language: ${{ fromJson(needs.detect.outputs.matrix) }}   # dynamic — set by detect job
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
