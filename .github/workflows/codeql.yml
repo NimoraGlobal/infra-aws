@@ -129,7 +129,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended    # broader ruleset — catches more patterns than default
@@ -137,12 +137,12 @@ jobs:
       - name: Autobuild
         # CodeQL needs to observe the code being compiled/interpreted.
         # Autobuild handles this automatically for most languages.
-        uses: github/codeql-action/autobuild@v3
+        uses: github/codeql-action/autobuild@v4
 
       - name: Perform CodeQL Analysis
         # Runs the actual scan and uploads results to the
         # GitHub Security tab → Code scanning alerts.
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"   # tags results by language in Security tab
 
